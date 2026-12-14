@@ -63,6 +63,7 @@ QtObject {
                 ["single_line", qsTr("单栏-总是换行")],
                 ["single_none", qsTr("单栏-无换行")],
                 ["single_code", qsTr("单栏-保留缩进")],
+                ["table", qsTr("表格-按单元格对齐")],
                 ["none", qsTr("不做处理")],
             ],
         }

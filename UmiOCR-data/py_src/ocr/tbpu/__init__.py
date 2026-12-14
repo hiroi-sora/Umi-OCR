@@ -10,6 +10,7 @@ from .parser_single_para import SinglePara
 from .parser_single_line import SingleLine
 from .parser_single_none import SingleNone
 from .parser_single_code import SingleCode
+from .parser_table import Table
 
 # 排版解析
 Parser = {
@@ -21,6 +22,7 @@ Parser = {
     "single_line": SingleLine,  # 单栏-总是换行
     "single_none": SingleNone,  # 单栏-无换行
     "single_code": SingleCode,  # 单栏-代码段
+    "table": Table,  # 表格-按单元格对齐
 }
 
 

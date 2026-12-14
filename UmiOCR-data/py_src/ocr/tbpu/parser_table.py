@@ -1,0 +1,80 @@
+# 排版解析-表格
+
+from statistics import median
+
+from .parser_multi_para import MultiPara
+from .parser_tools.line_preprocessing import linePreprocessing  # 行预处理
+from .parser_tools.paragraph_parse import word_separator  # 上下句间隔符
+from .parser_tools.table_parse import parseTable, toMarkdown  # 表格结构重建
+
+
+class Table(MultiPara):
+    def __init__(self):
+        super().__init__()
+        self.tbpuName = "排版解析-表格"
+
+    # 为同一行内相邻的文本块设置结尾分隔符
+    def set_row_end(self, textBlocks, group):
+        boxes = [textBlocks[i]["normalized_bbox"] for i in group]
+        h = max(median([b[3] - b[1] for b in boxes]), 1)  # 行高
+        for k, i in enumerate(group):
+            tb = textBlocks[i]
+            if k == len(group) - 1:  # 行末
+                tb["end"] = "\n"
+                continue
+            gap = boxes[k + 1][0] - boxes[k][2]  # 与右侧块的水平间距
+            if gap > h:  # 间距很大，视为不同单元格，补空格
+                tb["end"] = " "
+            else:  # 间距很小，同一句话被切分
+                letter1 = tb["text"][-1]
+                letter2 = textBlocks[group[k + 1]]["text"][0]
+                tb["end"] = word_separator(letter1, letter2)
+
+    def run(self, textBlocks):
+        textBlocks = linePreprocessing(textBlocks)  # 预处理
+        # 用标准化包围盒分析行列结构
+        result = parseTable([(tb["normalized_bbox"], tb["text"]) for tb in textBlocks])
+        if not result:
+            # 没有识别出表格结构，退化为「多栏-按自然段换行」，普通版面不受影响
+            return super().run(textBlocks)
+        groups = result["groups"]  # 行分组
+        table_rows = set(result["table"])  # 表格行的下标
+        # 统计表格整体的原始包围盒、置信度、文本来源
+        xMin = yMin = float("inf")
+        xMax = yMax = float("-inf")
+        scores = []
+        froms = set()
+        for r in table_rows:
+            for i in groups[r]:
+                tb = textBlocks[i]
+                for x, y in tb["box"]:  # 用原始 box ，避免旋转后坐标系不一致
+                    xMin, xMax = min(xMin, x), max(xMax, x)
+                    yMin, yMax = min(yMin, y), max(yMax, y)
+                if "score" in tb:
+                    scores.append(tb["score"])
+                froms.add(tb.get("from"))
+                del tb["normalized_bbox"]
+        # 生成表格文本块。整个表格作为一个文块，文本为 Markdown 表格
+        tableBlock = {
+            "box": [[xMin, yMin], [xMax, yMin], [xMax, yMax], [xMin, yMax]],
+            "score": sum(scores) / len(scores) if scores else 1.0,
+            "text": toMarkdown(result["header"], result["rows"]),
+            "end": "\n",
+        }
+        if froms == {"text"}:  # 全部来自直接提取的文本，保留来源标记
+            tableBlock["from"] = "text"
+        # 按行顺序输出：表格行合并为一个文块，其余行原样保留
+        newBlocks = []
+        isTableOut = False
+        for r, group in enumerate(groups):
+            if r in table_rows:
+                if not isTableOut:
+                    newBlocks.append(tableBlock)
+                    isTableOut = True
+                continue
+            self.set_row_end(textBlocks, group)
+            for i in group:
+                tb = textBlocks[i]
+                del tb["normalized_bbox"]
+                newBlocks.append(tb)
+        return newBlocks

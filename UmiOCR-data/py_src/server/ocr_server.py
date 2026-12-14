@@ -26,6 +26,7 @@ def get_ocr_options(is_format=True):
             ["single_line", "单栏-总是换行"],
             ["single_none", "单栏-无换行"],
             ["single_code", "单栏-保留缩进"],
+            ["table", "表格-按单元格对齐"],
             ["none", "不做处理"],
         ],
     }
