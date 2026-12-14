@@ -55,6 +55,7 @@ HEADER_WIDTH_RATIO = 1.8
 # 垂直方向断开：行距超过 中位行距 × 1.5 且超过 行高 × 1.2，就另起一张表
 GAP_SPLIT_RATIO = 1.5
 GAP_SPLIT_HEIGHT = 1.2
+# 区域里只有一行时估不出行距，放宽到 行高 × 3
 # 续行：与上一行间距小于 行高 × 0.5，且 80% 落在某一列的范围内
 CONTINUE_GAP_RATIO = 0.5
 CONTINUE_OVERLAP = 0.8
@@ -228,7 +229,7 @@ def _is_detached(region, cells):
     pitches = [
         region["tops"][i] - region["tops"][i - 1] for i in range(1, len(region["tops"]))
     ]
-    pitch = median(pitches) if pitches else region["height"]
+    pitch = median(pitches) if pitches else region["height"] * 3
     limit = max(pitch * GAP_SPLIT_RATIO, region["height"] * GAP_SPLIT_HEIGHT)
     return gap > limit
 
