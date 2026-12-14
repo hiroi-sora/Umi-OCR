@@ -1,4 +1,4 @@
-# =========================================
+﻿# =========================================
 # ============ 表格结构重建 ===============
 # =========================================
 
@@ -37,7 +37,9 @@ from .paragraph_parse import word_separator  # 上下句间隔符
 # 行聚类阈值：两块纵向重叠长度占较矮者高度的比例达到该值，视为同一行
 ROW_OVERLAP_RATIO = 0.5
 # 单元格合并阈值：行内相邻块的水平间距小于 行高 × 该比例 时，视为同一单元格
-CELL_MERGE_RATIO = 0.6
+CELL_MERGE_RATIO = 0.2
+# 两个文本块的重叠面积占较小者比例超过该值，视为同一格的重复检测
+DUPLICATE_OVERLAP = 0.5
 # 表格成立所需的最小行列数
 MIN_ROWS = 2  # 含表头
 MIN_COLS = 2
@@ -96,12 +98,15 @@ def group_rows(items):
 
 
 # 把一行内的文本块按水平间距合并为单元格。返回 [ {"box":..., "text":...}, ... ]
+# 同一个格子被检出两次（框几乎重合）时不重复叠字。
 def merge_cells(items, row):
     heights = [items[j][0][3] - items[j][0][1] for j in row]
     threshold = max(_median(heights) * CELL_MERGE_RATIO, 1.0)
     cells = []
     for j in row:  # row 已按 x 排序
         box, text = items[j]
+        if cells and _overlap_ratio(cells[-1]["box"], box) >= DUPLICATE_OVERLAP:
+            continue  # 重复检测，丢掉后一块
         if cells and box[0] - cells[-1]["box"][2] <= threshold:
             cell = cells[-1]
             sep = word_separator(cell["text"][-1], text[0])
@@ -115,6 +120,16 @@ def merge_cells(items, row):
         else:
             cells.append({"box": tuple(box), "text": text})
     return cells
+
+
+# 两个包围盒的重叠面积占较小者面积的比例
+def _overlap_ratio(a, b):
+    w = min(a[2], b[2]) - max(a[0], b[0])
+    h = min(a[3], b[3]) - max(a[1], b[1])
+    if w <= 0 or h <= 0:
+        return 0.0
+    small = min((a[2] - a[0]) * (a[3] - a[1]), (b[2] - b[0]) * (b[3] - b[1]))
+    return (w * h) / small if small > 0 else 0.0
 
 
 # 一列的左右边界（取中位数，个别宽单元格带不偏）。
@@ -202,6 +217,7 @@ def _new_region(r, cells, height):
         "bottoms": [max(c["box"][3] for c in cells)],
         "height": height,
         "extra": [],  # 单元格内的续行：[{"row", "col", "text", "index"}]
+        "span": None,  # 末尾的跨列单块行（可能被撤回）
     }
 
 
@@ -240,18 +256,53 @@ def _add_continuation(region, r, cell):
     return False
 
 
+# 行里只检出一个格子时，补进表格区域（该行其它格是空白或漏检）。
+# 只认没有跨到相邻列的格子；横跨整行的一行字不算。
+def _add_single_row(region, r, cell):
+    bounds = [_col_bounds(o) for o in region["cols"]]
+    x0, x1 = cell["box"][0], cell["box"][2]
+    for ci, (cl, cr) in enumerate(bounds):
+        left_limit = (bounds[ci - 1][1] + cl) / 2 if ci > 0 else float("-inf")
+        right_limit = (
+            (cr + bounds[ci + 1][0]) / 2 if ci < len(bounds) - 1 else float("inf")
+        )
+        if x0 < left_limit or x1 > right_limit:
+            continue  # 跨到了相邻列
+        ok, _ = _cell_col_fit(cell, (cl, cr), region["height"])
+        if ok:
+            region["rows"].append([r, [ci]])
+            region["tops"].append(cell["box"][1])
+            region["bottoms"].append(cell["box"][3])
+            return True
+    return False
+
+
+# 整行只有一块、却横跨了多列：可能是表格里的截面行/整行说明。
+# 先收下，如果它后面没有续行（多半是表格下方的一行字），收尾时再撤回。
+def _add_span_row(region, r, cell):
+    left = _col_bounds(region["cols"][0])[0]
+    right = _col_bounds(region["cols"][-1])[1]
+    margin = region["height"]
+    if cell["box"][0] < left - margin or cell["box"][2] > right + margin:
+        return False
+    region["rows"].append([r, [0]])
+    region["tops"].append(cell["box"][1])
+    region["bottoms"].append(cell["box"][3])
+    region["span"] = len(region["rows"]) - 1
+    return True
+
+
 # 自上而下扫描所有行，切出若干表格区域
 def _detect_regions(rows_cells):
     regions = []
     cur = None
     for r, cells in enumerate(rows_cells):
-        if len(cells) < MIN_COLS:  # 单块行：可能是续行，也可能是正文
-            if (
-                cur is not None
-                and len(cells) == 1
-                and _add_continuation(cur, r, cells[0])
-            ):
-                continue
+        if len(cells) < MIN_COLS:  # 单块行：可能是续行、空格子，也可能是正文
+            if cur is not None and len(cells) == 1 and not _is_detached(cur, cells):
+                if _add_continuation(cur, r, cells[0]):
+                    continue
+                if _add_single_row(cur, r, cells[0]) or _add_span_row(cur, r, cells[0]):
+                    continue
             cur = None
             continue
         height = _median([c["box"][3] - c["box"][1] for c in cells])
@@ -271,10 +322,18 @@ def _detect_regions(rows_cells):
         cur["rows"].append([r, mapping])
         cur["tops"].append(min(c["box"][1] for c in cells))
         cur["bottoms"].append(max(c["box"][3] for c in cells))
+        cur["span"] = None  # 后面还有正常行，跨列行就坐实了
         for ci, cell in zip(mapping, cells):
             col = cur["cols"][ci]
             insort(col["left"], cell["box"][0])
             insort(col["right"], cell["box"][2])
+    # 收尾：末尾孤零零的跨列行多半是表格下面的一行字，撤掉
+    for reg in regions:
+        if reg["span"] is not None and reg["span"] == len(reg["rows"]) - 1:
+            reg["rows"].pop()
+            reg["tops"].pop()
+            reg["bottoms"].pop()
+            reg["span"] = None
     return regions
 
 

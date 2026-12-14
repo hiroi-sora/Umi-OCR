@@ -1,4 +1,4 @@
-# -*- coding: utf-8 -*-
+﻿# -*- coding: utf-8 -*-
 """表格排版解析（tbpu.parser_table）的确定性测试。
 
 不依赖 OCR 引擎、Qt 与第三方库，直接构造文本块包围盒即可运行：
@@ -321,6 +321,68 @@ class TestParseTables(unittest.TestCase):
         res = parseTables(items_of(blocks))
         self.assertIsNotNone(res)
         self.assertEqual(res["tables"][0]["header"], ["左1", "右1"])
+
+
+class TestRobustness(unittest.TestCase):
+    """单字表格、重复检测、空白格、截面行等健壮性用例。"""
+
+    def test_char_grid_not_rotated(self):
+        """整表都是单字时，不能被当成 90° 旋转（那会把整页坐标转置）。"""
+        blocks = []
+        for r in range(3):
+            for c in range(4):
+                blocks.append(
+                    tb(30 + c * 90, 40 + r * 40, 50 + c * 90, 70 + r * 40,
+                       chr(ord("A") + c) + str(r + 1))
+                )
+        out = getParser("table").run(blocks)
+        self.assertEqual(len(out), 1)
+        self.assertTrue(out[0]["text"].startswith("| A1 | B1 | C1 | D1 |"))
+        self.assertEqual(len(out[0]["text"].splitlines()), 4)
+
+    def test_duplicate_block_not_doubled(self):
+        """同一格被检出两次（框几乎重合）时只保留一份文字。"""
+        blocks = [
+            tb(40, 40, 90, 66, "名称"),
+            tb(42, 41, 91, 67, "名称"),  # 重复检测
+            tb(200, 40, 260, 66, "数量"),
+            tb(40, 80, 90, 106, "苹果"),
+            tb(200, 80, 260, 106, "3"),
+            tb(40, 120, 90, 146, "香蕉"),
+            tb(200, 120, 260, 146, "12"),
+        ]
+        res = parseTables(items_of(blocks))
+        self.assertEqual(res["tables"][0]["header"], ["名称", "数量"])
+
+    def test_section_row_inside_table(self):
+        """表格中间的整行说明（只一块、横跨多列）保留为一行。"""
+        blocks = [
+            tb(40, 40, 90, 66, "项目"),
+            tb(200, 40, 260, 66, "金额"),
+            tb(40, 80, 90, 106, "收入"),
+            tb(200, 80, 260, 106, "1000"),
+            tb(40, 120, 260, 146, "以下为成本部分"),
+            tb(40, 160, 90, 186, "成本"),
+            tb(200, 160, 260, 186, "400"),
+        ]
+        res = parseTables(items_of(blocks))
+        table = res["tables"][0]
+        self.assertEqual(table["rows"][1][0], "以下为成本部分")
+        self.assertEqual(table["rows"][2], ["成本", "400"])
+
+    def test_trailing_line_after_table_not_absorbed(self):
+        """表格下方紧跟的一行说明（只一块）不应并进表格。"""
+        blocks = [
+            tb(40, 40, 90, 66, "项目"),
+            tb(200, 40, 260, 66, "金额"),
+            tb(40, 80, 90, 106, "收入"),
+            tb(200, 80, 260, 106, "1000"),
+            tb(40, 120, 400, 146, "数据来源：统计局"),
+        ]
+        res = parseTables(items_of(blocks))
+        self.assertEqual(res["tables"][0]["rowIndexes"], [0, 1])
+        out = getParser("table").run(blocks)
+        self.assertEqual(out[-1]["text"], "数据来源：统计局")
 
 
 class TestLocalRegions(unittest.TestCase):
