@@ -150,13 +150,14 @@ def _cell_col_fit(cell, bounds, height):
 # loose=True 时放宽到「离得最近的列」，供表头回推使用（表头常与数据行错位）。
 def _map_cells(cells, cols, height, loose=False):
     bounds = [_col_bounds(o) for o in cols]
-    used = set()
     mapping = []
+    start = 0  # 格子按 x 排序，列也只能往后找，省掉重复比较
     for cell in cells:
         best, best_ratio = None, 0.0
-        for ci, b in enumerate(bounds):
-            if ci in used:
-                continue
+        for ci in range(start, len(bounds)):
+            b = bounds[ci]
+            if best is not None and b[0] > cell["box"][2] and not loose:
+                break  # 后面的列都在格子右边了，看了也没用
             if loose:
                 col_width = max(b[1] - b[0], 1.0)
                 dist = abs((cell["box"][0] + cell["box"][2]) / 2 - (b[0] + b[1]) / 2)
@@ -168,10 +169,8 @@ def _map_cells(cells, cols, height, loose=False):
                 best, best_ratio = ci, ratio
         if best is None:
             return None
-        used.add(best)
         mapping.append(best)
-    if any(mapping[i] >= mapping[i + 1] for i in range(len(mapping) - 1)):
-        return None  # 列顺序交叉，说明不是同一套列
+        start = best + 1
     return mapping
 
 
