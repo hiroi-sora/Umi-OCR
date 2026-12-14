@@ -36,6 +36,7 @@ class Table(MultiPara):
         xMax = yMax = float("-inf")
         scores = []
         froms = set()
+        origin = []  # 合并前的原始文块，留给PDF输出按原坐标写字
         for r in table["rowIndexes"]:
             for i in groups[r]:
                 tb = textBlocks[i]
@@ -46,11 +47,13 @@ class Table(MultiPara):
                     scores.append(tb["score"])
                 froms.add(tb.get("from"))
                 del tb["normalized_bbox"]
+                origin.append(tb)
         block = {
             "box": [[xMin, yMin], [xMax, yMin], [xMax, yMax], [xMin, yMax]],
             "score": sum(scores) / len(scores) if scores else 1.0,
             "text": toMarkdown(table["header"], table["rows"]),
             "end": "\n",
+            "origin": origin,
         }
         if froms == {"text"}:  # 全部来自直接提取的文本，保留来源标记
             block["from"] = "text"

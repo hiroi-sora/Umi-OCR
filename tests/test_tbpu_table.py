@@ -349,6 +349,17 @@ class TestTableParser(unittest.TestCase):
         self.assertEqual(out[0]["box"][0], [30, 100])
         self.assertEqual(out[0]["box"][2], [510, 250])
 
+    def test_run_output_carries_origin_for_pdf(self):
+        """表格文块带上合并前的原始文块，供 PDF 文字层按原坐标写入。"""
+        out = self.parser.run(grid_blocks())
+        origin = out[0]["origin"]
+        self.assertEqual(len(origin), 16)
+        self.assertEqual(origin[0]["text"], "城市")
+        self.assertEqual(origin[0]["box"][0], [30, 100])
+        self.assertNotIn("normalized_bbox", origin[0])
+        # 文本输出仍然是整表 Markdown
+        self.assertTrue(out[0]["text"].startswith("| 城市 | 销量 |"))
+
     def test_run_keeps_caption_and_table_position(self):
         blocks = [tb(30, 40, 200, 70, "表 1 各城市销量")] + grid_blocks()
         out = self.parser.run(blocks)

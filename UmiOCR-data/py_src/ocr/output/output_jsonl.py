@@ -1,6 +1,7 @@
 # 输出到jsonl文件
 
 from .output import Output
+from .tools import getPublicData
 
 import json
 
@@ -20,5 +21,8 @@ class OutputJsonl(Output):
 
     def print(self, res):  # 输出图片结果
         # 不忽略空白条目
+        res = dict(res)
+        if isinstance(res.get("data"), list):
+            res["data"] = getPublicData(res["data"])  # 去掉 origin 等内部字段
         with open(self.outputPath, "a", encoding="utf-8") as f:  # 追加写入本地文件
             f.write(json.dumps(res, ensure_ascii=False) + "\n")
