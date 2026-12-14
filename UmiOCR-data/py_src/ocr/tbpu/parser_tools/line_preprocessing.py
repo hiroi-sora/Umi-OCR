@@ -18,14 +18,9 @@ def _distance(point1, point2):
 
 # 计算一个box的旋转角度
 def _calculateAngle(box):
-    # 获取宽高
-    width = _distance(box[0], box[1])
-    height = _distance(box[1], box[2])
-    # 选择距离较大的两个顶点对，计算角度弧度值
-    if width < height:
-        angle_rad = atan2(box[2][1] - box[1][1], box[2][0] - box[1][0])
-    else:
-        angle_rad = atan2(box[1][1] - box[0][1], box[1][0] - box[0][0])
+    # 一律用 box 的上边缘估角度。原先在「宽 < 高」时改看右边缘，但单字表格、
+    # 数字列表里每个字框都是竖长的，那样会把整页估成 90° 并转置，表格直接散架。
+    angle_rad = atan2(box[1][1] - box[0][1], box[1][0] - box[0][0])
     # 标准化角度到[-pi/2, pi/2)范围（加上阈值）
     if angle_rad < -pi / 2 + angle_threshold_rad:
         angle_rad += pi
