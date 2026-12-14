@@ -64,7 +64,9 @@ class Table(MultiPara):
         textBlocks = [tb for tb in textBlocks if tb.get("text")]  # 过滤空文本块
         if not textBlocks:
             return []  # 没有文字，后面的预处理也就不用走了
-        textBlocks = linePreprocessing(textBlocks)  # 预处理
+        # 表格里单字块很常见（坐标表、数字表），宽 16 高 27 也会被当成竖排，
+        # 所以这里用更严的宽高比，只有明显竖长的块才按竖排估角度。
+        textBlocks = linePreprocessing(textBlocks, minVerticalRatio=2.0)  # 预处理
         # 用标准化包围盒分析行列结构
         result = parseTables([(tb["normalized_bbox"], tb["text"]) for tb in textBlocks])
         if not result:
