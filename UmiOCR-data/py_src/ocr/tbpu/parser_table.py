@@ -5,7 +5,7 @@ from statistics import median
 from .parser_multi_para import MultiPara
 from .parser_tools.line_preprocessing import linePreprocessing  # 行预处理
 from .parser_tools.paragraph_parse import word_separator  # 上下句间隔符
-from .parser_tools.table_parse import parseTable, toMarkdown  # 表格结构重建
+from .parser_tools.table_parse import parseTables, toMarkdown  # 表格结构重建
 
 
 class Table(MultiPara):
@@ -30,21 +30,13 @@ class Table(MultiPara):
                 letter2 = textBlocks[group[k + 1]]["text"][0]
                 tb["end"] = word_separator(letter1, letter2)
 
-    def run(self, textBlocks):
-        textBlocks = linePreprocessing(textBlocks)  # 预处理
-        # 用标准化包围盒分析行列结构
-        result = parseTable([(tb["normalized_bbox"], tb["text"]) for tb in textBlocks])
-        if not result:
-            # 没有识别出表格结构，退化为「多栏-按自然段换行」，普通版面不受影响
-            return super().run(textBlocks)
-        groups = result["groups"]  # 行分组
-        table_rows = set(result["table"])  # 表格行的下标
-        # 统计表格整体的原始包围盒、置信度、文本来源
+    # 把一张表的所有行合并成一个 Markdown 表格文块
+    def get_table_block(self, textBlocks, groups, table):
         xMin = yMin = float("inf")
         xMax = yMax = float("-inf")
         scores = []
         froms = set()
-        for r in table_rows:
+        for r in table["rowIndexes"]:
             for i in groups[r]:
                 tb = textBlocks[i]
                 for x, y in tb["box"]:  # 用原始 box ，避免旋转后坐标系不一致
@@ -54,23 +46,36 @@ class Table(MultiPara):
                     scores.append(tb["score"])
                 froms.add(tb.get("from"))
                 del tb["normalized_bbox"]
-        # 生成表格文本块。整个表格作为一个文块，文本为 Markdown 表格
-        tableBlock = {
+        block = {
             "box": [[xMin, yMin], [xMax, yMin], [xMax, yMax], [xMin, yMax]],
             "score": sum(scores) / len(scores) if scores else 1.0,
-            "text": toMarkdown(result["header"], result["rows"]),
+            "text": toMarkdown(table["header"], table["rows"]),
             "end": "\n",
         }
         if froms == {"text"}:  # 全部来自直接提取的文本，保留来源标记
-            tableBlock["from"] = "text"
-        # 按行顺序输出：表格行合并为一个文块，其余行原样保留
+            block["from"] = "text"
+        return block
+
+    def run(self, textBlocks):
+        textBlocks = linePreprocessing(textBlocks)  # 预处理
+        # 用标准化包围盒分析行列结构
+        result = parseTables([(tb["normalized_bbox"], tb["text"]) for tb in textBlocks])
+        if not result:
+            # 没有识别出表格结构，退化为「多栏-按自然段换行」，普通版面不受影响
+            return super().run(textBlocks)
+        groups = result["groups"]  # 行分组
+        starts = {}  # 表格首行下标 -> 表格
+        tableRows = set()  # 所有属于表格的行下标
+        for table in result["tables"]:
+            starts[table["rowIndexes"][0]] = table
+            tableRows.update(table["rowIndexes"])
+        # 按行顺序输出：每张表在它自己的位置合并为一个文块，其余行原样保留
         newBlocks = []
-        isTableOut = False
         for r, group in enumerate(groups):
-            if r in table_rows:
-                if not isTableOut:
-                    newBlocks.append(tableBlock)
-                    isTableOut = True
+            if r in starts:
+                newBlocks.append(self.get_table_block(textBlocks, groups, starts[r]))
+                continue
+            if r in tableRows:
                 continue
             self.set_row_end(textBlocks, group)
             for i in group:

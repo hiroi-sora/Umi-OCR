@@ -11,7 +11,8 @@
 - 有框线 / 无框线的常规网格；
 - 右对齐数值列（每格左边缘不一致）；
 - 同一单元格的文字被检测器切成多块；
-- 表格上方的标题行与表格共存；
+- 表格上方的标题行、与列位置对不上的页眉行；
+- 同页两张列数相同的表格，中间夹着正文；
 - Markdown 特殊字符转义；
 - 多栏正文不会被误判成表格（退化路径）；
 - 空输入、单块、单列等异常输入。
@@ -38,7 +39,7 @@ if "umi_log" not in sys.modules:
     sys.modules["umi_log"] = _fake
 
 from ocr.tbpu import getParser  # noqa: E402
-from ocr.tbpu.parser_tools.table_parse import parseTable, toMarkdown  # noqa: E402
+from ocr.tbpu.parser_tools.table_parse import parseTables, toMarkdown  # noqa: E402
 
 
 def tb(x0, y0, x1, y1, text):
@@ -51,7 +52,7 @@ def tb(x0, y0, x1, y1, text):
 
 
 def items_of(blocks):
-    """把文本块转为 parseTable 需要的 (bbox, text) 列表。"""
+    """把文本块转为 parseTables 需要的 (bbox, text) 列表。"""
     boxes = []
     for b in blocks:
         xs = [p[0] for p in b["box"]]
@@ -91,16 +92,38 @@ def grid_blocks(rows=GRID, row_h=40, gaps=None):
     return blocks
 
 
-class TestParseTable(unittest.TestCase):
+# 两列布局的表格数据，供「两张表同页」类用例复用
+TABLE_A = [["城市", "销量"], ["北京", "1280"], ["上海", "1093"]]
+TABLE_B = [["型号", "功率"], ["A-100", "120W"], ["B-200", "250W"]]
+
+
+def two_tables_blocks():
+    """表 A（y=100 起）+ 一行正文（y=220）+ 表 B（y=260 起）。"""
+    blocks = []
+    for r, row in enumerate(TABLE_A):
+        y = 100 + r * 40
+        blocks.append(tb(30, y, 90, y + 30, row[0]))
+        blocks.append(tb(200, y, 260, y + 30, row[1]))
+    blocks.append(tb(30, 220, 400, 250, "下表是另一组数据"))
+    for r, row in enumerate(TABLE_B):
+        y = 260 + r * 40
+        blocks.append(tb(30, y, 90, y + 30, row[0]))
+        blocks.append(tb(200, y, 260, y + 30, row[1]))
+    return blocks
+
+
+class TestParseTables(unittest.TestCase):
     def test_grid(self):
         """常规网格：表头 + 3 行数据。"""
-        res = parseTable(items_of(grid_blocks()))
+        res = parseTables(items_of(grid_blocks()))
         self.assertIsNotNone(res)
-        self.assertEqual(res["header"], ["城市", "销量", "同比", "负责人"])
-        self.assertEqual(len(res["rows"]), 3)
-        self.assertEqual(res["rows"][2], ["广州", "874", "-2%", "王五"])
+        self.assertEqual(len(res["tables"]), 1)
+        table = res["tables"][0]
+        self.assertEqual(table["header"], ["城市", "销量", "同比", "负责人"])
+        self.assertEqual(len(table["rows"]), 3)
+        self.assertEqual(table["rows"][2], ["广州", "874", "-2%", "王五"])
         self.assertEqual(
-            toMarkdown(res["header"], res["rows"]),
+            toMarkdown(table["header"], table["rows"]),
             "| 城市 | 销量 | 同比 | 负责人 |\n"
             "| --- | --- | --- | --- |\n"
             "| 北京 | 1280 | 12% | 张三 |\n"
@@ -109,7 +132,7 @@ class TestParseTable(unittest.TestCase):
         )
         # 行分组覆盖全部块
         self.assertEqual(sorted(sum(res["groups"], [])), list(range(16)))
-        self.assertEqual(res["table"], [0, 1, 2, 3])
+        self.assertEqual(table["rowIndexes"], [0, 1, 2, 3])
 
     def test_right_aligned_column(self):
         """右对齐的数值列：左边缘逐行不同，仍应按列顺序对齐。"""
@@ -129,11 +152,12 @@ class TestParseTable(unittest.TestCase):
             right = COL_X[1] + 120
             w = gaps[r][1]
             blocks.append(tb(right - w, 100 + r * 40, right, 130 + r * 40, row[1]))
-        res = parseTable(items_of(blocks))
+        res = parseTables(items_of(blocks))
         self.assertIsNotNone(res)
-        self.assertEqual(res["header"], ["项目", "金额"])
+        table = res["tables"][0]
+        self.assertEqual(table["header"], ["项目", "金额"])
         self.assertEqual(
-            res["rows"], [["A", "1,234,567"], ["B", "890"], ["C", "98,765"]]
+            table["rows"], [["A", "1,234,567"], ["B", "890"], ["C", "98,765"]]
         )
 
     def test_cell_split_into_two_blocks(self):
@@ -145,26 +169,88 @@ class TestParseTable(unittest.TestCase):
             tb(30, 140, 90, 170, "北京"),
             tb(240, 140, 300, 170, "张三"),
         ]
-        res = parseTable(items_of(blocks))
+        res = parseTables(items_of(blocks))
         self.assertIsNotNone(res)
-        self.assertEqual(res["header"], ["销售额万元", "负责人"])
-        self.assertEqual(res["rows"], [["北京", "张三"]])
+        table = res["tables"][0]
+        self.assertEqual(table["header"], ["销售额万元", "负责人"])
+        self.assertEqual(table["rows"], [["北京", "张三"]])
 
     def test_table_with_caption(self):
         """表格上方的标题行不应被并入表格。"""
         blocks = [tb(30, 40, 200, 70, "表 1 各城市销量")] + grid_blocks()
-        res = parseTable(items_of(blocks))
+        res = parseTables(items_of(blocks))
         self.assertIsNotNone(res)
-        self.assertEqual(len(res["header"]), 4)
+        table = res["tables"][0]
+        self.assertEqual(len(table["header"]), 4)
         # 标题行不属于表格
-        self.assertEqual(res["table"], [1, 2, 3, 4])
+        self.assertEqual(table["rowIndexes"], [1, 2, 3, 4])
         self.assertEqual(sorted(sum(res["groups"], [])), list(range(17)))
 
+    def test_two_tables_separated_by_text(self):
+        """同页两张列数相同的表格，中间夹着正文：不能合并成一张表。"""
+        res = parseTables(items_of(two_tables_blocks()))
+        self.assertIsNotNone(res)
+        tables = res["tables"]
+        self.assertEqual(len(tables), 2)
+        self.assertEqual(tables[0]["header"], ["城市", "销量"])
+        self.assertEqual(tables[0]["rowIndexes"], [0, 1, 2])
+        self.assertEqual(tables[1]["header"], ["型号", "功率"])
+        self.assertEqual(tables[1]["rowIndexes"], [4, 5, 6])
+
+    def test_two_tables_order_kept(self):
+        """每张表在各自的位置输出，中间的正文不会被挤到最后。"""
+        out = getParser("table").run(two_tables_blocks())
+        self.assertEqual(len(out), 3)
+        self.assertTrue(out[0]["text"].startswith("| 城市 | 销量 |"))
+        self.assertEqual(out[1]["text"], "下表是另一组数据")
+        self.assertTrue(out[2]["text"].startswith("| 型号 | 功率 |"))
+
+    def test_row_with_wrong_column_position_excluded(self):
+        """表格下方紧跟着一行说明，被切成 3 块、数量与列数相同，但横向位置对不上。"""
+        blocks = [
+            tb(30, 100, 90, 130, "项目"),
+            tb(180, 100, 300, 130, "金额"),
+            tb(380, 100, 440, 130, "占比"),
+            tb(30, 140, 90, 170, "收入"),
+            tb(180, 140, 300, 170, "1000"),
+            tb(380, 140, 440, 170, "62%"),
+            tb(30, 180, 90, 210, "成本"),
+            tb(180, 180, 300, 210, "400"),
+            tb(380, 180, 440, 210, "25%"),
+            # 说明行：行距与表格一致，但三块位置对不上列
+            tb(30, 220, 200, 250, "数据来源：统计局"),
+            tb(230, 220, 290, 250, "2024年"),
+            tb(500, 220, 560, 250, "整理"),
+        ]
+        res = parseTables(items_of(blocks))
+        self.assertIsNotNone(res)
+        table = res["tables"][0]
+        self.assertEqual(table["header"], ["项目", "金额", "占比"])
+        self.assertEqual(table["rowIndexes"], [0, 1, 2])
+        # 说明行仍在输出里，只是按普通文本处理
+        out = getParser("table").run(blocks)
+        self.assertTrue(out[0]["text"].startswith("| 项目 | 金额 | 占比 |"))
+        self.assertEqual(
+            [b["text"] for b in out[1:]], ["数据来源：统计局", "2024年", "整理"]
+        )
+
+    def test_single_candidate_row_is_not_table(self):
+        """只有一行凑够列数，其余都是单块行：不算表格。"""
+        blocks = [
+            tb(30, 100, 90, 130, "甲"),
+            tb(200, 100, 260, 130, "乙"),
+            tb(30, 140, 400, 170, "只有一列的正文行"),
+            tb(30, 180, 400, 210, "另一行正文"),
+        ]
+        self.assertIsNone(parseTables(items_of(blocks)))
+
     def test_markdown_escape(self):
-        """单元格内的竖线需要转义，否则会破坏 Markdown 表格。"""
-        md = toMarkdown(["a|b", "c"], [["x|y", "z"]])
-        self.assertEqual(md.splitlines()[0], "| a\\|b | c |")
-        self.assertEqual(md.splitlines()[2], "| x\\|y | z |")
+        """竖线、反斜杠都要转义，否则表格会被拆坏或丢字符。"""
+        md = toMarkdown(["a|b"], [["x\\|y"], ["c\\d"], ["e\nf"]])
+        self.assertEqual(md.splitlines()[0], "| a\\|b |")
+        self.assertEqual(md.splitlines()[2], "| x\\\\\\|y |")  # 原文 x\|y
+        self.assertEqual(md.splitlines()[3], "| c\\\\d |")  # 原文 c\d
+        self.assertEqual(md.splitlines()[4], "| e f |")  # 换行替换为空格
 
     def test_prose_columns_rejected(self):
         """两端对齐的多栏正文：每“格”都是一整行文字，不应识别为表格。"""
@@ -180,28 +266,49 @@ class TestParseTable(unittest.TestCase):
         for i, line in enumerate(lines):
             blocks.append(tb(40, 40 + i * 34, 420, 66 + i * 34, line))
             blocks.append(tb(590, 40 + i * 34, 968, 66 + i * 34, line[::-1]))
-        self.assertIsNone(parseTable(items_of(blocks)))
+        self.assertIsNone(parseTables(items_of(blocks)))
+
+    def test_prose_table_dropped_but_next_kept(self):
+        """多栏正文与真表格同页时，只丢正文那一段。"""
+        prose = [
+            "随着深度学习技术的快速发展，文本识别在移动端",
+            "的应用越来越广泛。与服务器端相比，移动端设备",
+            "的算力与内存都受到严格限制，因此轻量化的模型",
+        ]
+        blocks = []
+        for i, line in enumerate(prose):
+            blocks.append(tb(40, 40 + i * 34, 420, 66 + i * 34, line))
+            blocks.append(tb(590, 40 + i * 34, 968, 66 + i * 34, line[::-1]))
+        base = 200
+        for r, row in enumerate(TABLE_B):
+            y = base + r * 40
+            blocks.append(tb(40, y, 120, y + 30, row[0]))
+            blocks.append(tb(240, y, 340, y + 30, row[1]))
+        res = parseTables(items_of(blocks))
+        self.assertIsNotNone(res)
+        self.assertEqual(len(res["tables"]), 1)
+        self.assertEqual(res["tables"][0]["header"], ["型号", "功率"])
 
     def test_single_column_rejected(self):
         blocks = [
             tb(40, 100 + i * 40, 400, 130 + i * 40, "第%d行" % i) for i in range(5)
         ]
-        self.assertIsNone(parseTable(items_of(blocks)))
+        self.assertIsNone(parseTables(items_of(blocks)))
 
     def test_single_block(self):
-        self.assertIsNone(parseTable(items_of([tb(0, 0, 10, 10, "唯一")])))
+        self.assertIsNone(parseTables(items_of([tb(0, 0, 10, 10, "唯一")])))
 
     def test_empty(self):
-        self.assertIsNone(parseTable([]))
+        self.assertIsNone(parseTables([]))
 
     def test_empty_text_ignored(self):
         """空文本块不参与分析，也不影响其它块的下标。"""
         blocks = grid_blocks()
         blocks.insert(0, tb(0, 0, 0, 0, ""))
-        res = parseTable(items_of(blocks))
+        res = parseTables(items_of(blocks))
         self.assertIsNotNone(res)
-        # "table" 是行下标，不受空块影响；"groups" 中的块下标已偏移 1
-        self.assertEqual(res["table"], [0, 1, 2, 3])
+        # "rowIndexes" 是行下标，不受空块影响；"groups" 中的块下标已偏移 1
+        self.assertEqual(res["tables"][0]["rowIndexes"], [0, 1, 2, 3])
         self.assertEqual(sorted(sum(res["groups"], [])), list(range(1, 17)))
 
     def test_two_block_row_not_merged(self):
@@ -211,9 +318,9 @@ class TestParseTable(unittest.TestCase):
             y = 100 + r * 40
             blocks.append(tb(30, y, 90, y + 30, a))
             blocks.append(tb(150, y, 210, y + 30, b))  # 间距 60 > 0.6*30=18
-        res = parseTable(items_of(blocks))
+        res = parseTables(items_of(blocks))
         self.assertIsNotNone(res)
-        self.assertEqual(res["header"], ["左1", "右1"])
+        self.assertEqual(res["tables"][0]["header"], ["左1", "右1"])
 
 
 class TestTableParser(unittest.TestCase):

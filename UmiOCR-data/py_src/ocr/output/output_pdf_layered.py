@@ -97,6 +97,11 @@ class OutputPdfLayered(Output):
         for tb in res["data"]:
             if self.opacity == 0 and "from" in tb and tb["from"] == "text":
                 continue  # 双层（透明文字）模式下，跳过直接提取的文本，只写入OCR文本
+            if self.opacity == 0 and "\n" in tb["text"]:
+                # 多行文块（如表格方案合并出的 Markdown 表格）无法按单行落到原位置，
+                # 写进透明文字层只会挤在包围盒左下角，跳过更干净。
+                # 单层PDF的正文就是这些文字，不能跳，保持原样写入。
+                continue
             if not isInsertFont:  # 页面插入字体
                 self.isInsertFont = isInsertFont = True
                 page.insert_font(fontname="cjk", fontbuffer=self.font.buffer)
