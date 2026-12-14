@@ -37,7 +37,8 @@ class Table(MultiPara):
         scores = []
         froms = set()
         origin = []  # 合并前的原始文块，留给PDF输出按原坐标写字
-        for r in table["rowIndexes"]:
+        rows = sorted(set(table["rowIndexes"]) | set(table.get("extraRows", [])))
+        for r in rows:
             for i in groups[r]:
                 tb = textBlocks[i]
                 for x, y in tb["box"]:  # 用原始 box ，避免旋转后坐标系不一致
@@ -60,6 +61,9 @@ class Table(MultiPara):
         return block
 
     def run(self, textBlocks):
+        textBlocks = [tb for tb in textBlocks if tb.get("text")]  # 过滤空文本块
+        if not textBlocks:
+            return []  # 没有文字，后面的预处理也就不用走了
         textBlocks = linePreprocessing(textBlocks)  # 预处理
         # 用标准化包围盒分析行列结构
         result = parseTables([(tb["normalized_bbox"], tb["text"]) for tb in textBlocks])
@@ -72,6 +76,7 @@ class Table(MultiPara):
         for table in result["tables"]:
             starts[table["rowIndexes"][0]] = table
             tableRows.update(table["rowIndexes"])
+            tableRows.update(table.get("extraRows", []))  # 并入单元格的续行
         # 按行顺序输出：每张表在它自己的位置合并为一个文块，其余行原样保留
         newBlocks = []
         for r, group in enumerate(groups):

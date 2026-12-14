@@ -323,6 +323,111 @@ class TestParseTables(unittest.TestCase):
         self.assertEqual(res["tables"][0]["header"], ["左1", "右1"])
 
 
+class TestLocalRegions(unittest.TestCase):
+    """局部表格区域相关的回归用例（多表、空白格、表头、续行）。"""
+
+    def test_two_tables_different_columns(self):
+        """同页两张列数不同的表格，各自成表。"""
+        blocks = []
+        rows_a = [
+            ["项目", "金额", "占比"],
+            ["收入", "1000", "62%"],
+            ["成本", "400", "25%"],
+        ]
+        for r, row in enumerate(rows_a):
+            y = 60 + r * 40
+            for c, text in enumerate(row):
+                x = [40, 160, 320][c]
+                blocks.append(tb(x, y, x + [90, 120, 80][c], y + 26, text))
+        rows_b = [["设备", "数量"], ["打印机", "3"], ["扫描仪", "2"]]
+        for r, row in enumerate(rows_b):
+            y = 260 + r * 40
+            for c, text in enumerate(row):
+                x = [40, 300][c]
+                blocks.append(tb(x, y, x + [110, 100][c], y + 26, text))
+        res = parseTables(items_of(blocks))
+        self.assertEqual(len(res["tables"]), 2)
+        self.assertEqual(res["tables"][0]["header"], ["项目", "金额", "占比"])
+        self.assertEqual(res["tables"][1]["header"], ["设备", "数量"])
+        self.assertEqual(res["tables"][1]["rows"], [["打印机", "3"], ["扫描仪", "2"]])
+
+    def test_blank_cell_keeps_column(self):
+        """某一行少识别出一个格子，该行仍按位置对齐，不会左移。"""
+        blocks = [
+            tb(30, 60, 90, 86, "项目"),
+            tb(180, 60, 300, 86, "金额"),
+            tb(380, 60, 440, 86, "占比"),
+            tb(30, 100, 90, 126, "收入"),
+            tb(380, 100, 440, 126, "62%"),  # 中间的“金额”漏检
+            tb(30, 140, 90, 166, "成本"),
+            tb(180, 140, 300, 166, "400"),
+            tb(380, 140, 440, 166, "25%"),
+        ]
+        res = parseTables(items_of(blocks))
+        self.assertEqual(res["tables"][0]["rows"][0], ["收入", "", "62%"])
+        self.assertEqual(res["tables"][0]["rows"][1], ["成本", "400", "25%"])
+
+    def test_wide_caption_not_header(self):
+        """表格上方横跨几列的一行字，不应被当成表头。"""
+        blocks = [
+            tb(30, 40, 250, 66, "2024年度报告"),
+            tb(300, 40, 360, 66, "第3页"),
+            tb(400, 40, 460, 66, "机密"),
+            tb(30, 100, 90, 126, "项目"),
+            tb(180, 100, 300, 126, "金额"),
+            tb(380, 100, 440, 126, "占比"),
+            tb(30, 140, 90, 166, "收入"),
+            tb(180, 140, 300, 166, "1000"),
+            tb(380, 140, 440, 166, "62%"),
+            tb(30, 180, 90, 206, "成本"),
+            tb(180, 180, 300, 206, "400"),
+            tb(380, 180, 440, 206, "25%"),
+        ]
+        res = parseTables(items_of(blocks))
+        self.assertEqual(res["tables"][0]["header"], ["项目", "金额", "占比"])
+        self.assertEqual(res["tables"][0]["rowIndexes"], [1, 2, 3])
+
+    def test_header_offset_from_data(self):
+        """表头比数据行偏左（右对齐数值列的常见排版），仍应保留为表头。"""
+        blocks = [
+            tb(35, 80, 82, 114, "项目"),
+            tb(216, 80, 310, 114, "金额 (元)"),
+            tb(398, 82, 444, 113, "占比"),
+            tb(37, 126, 121, 155, "营业收入"),
+            tb(273, 128, 371, 156, "1,234,567"),
+            tb(396, 127, 446, 157, "62%"),
+            tb(38, 171, 122, 200, "营业成本"),
+            tb(290, 172, 372, 201, "890,123"),
+            tb(396, 171, 446, 201, "44%"),
+        ]
+        res = parseTables(items_of(blocks))
+        self.assertEqual(res["tables"][0]["header"], ["项目", "金额 (元)", "占比"])
+        self.assertEqual(len(res["tables"][0]["rows"]), 2)
+
+    def test_wrapped_cell_merged(self):
+        """单元格内换行（同格第二行独立成块）应并回上一行。"""
+        blocks = [
+            tb(48, 60, 108, 86, "条款"),
+            tb(168, 60, 368, 86, "内容"),
+            tb(48, 100, 108, 126, "第一条"),
+            tb(168, 100, 368, 126, "本条用于说明责任范围"),
+            tb(48, 140, 108, 166, "第二条"),
+            tb(168, 140, 368, 166, "本条用于说明赔付方式"),
+            tb(168, 166, 300, 192, "以及免责情形"),  # 上一格换行后的第二行
+        ]
+        res = parseTables(items_of(blocks))
+        table = res["tables"][0]
+        self.assertEqual(
+            table["rows"][1], ["第二条", "本条用于说明赔付方式以及免责情形"]
+        )
+        self.assertEqual(len(table["extraRows"]), 1)
+
+    def test_empty_input(self):
+        self.assertIsNone(parseTables([]))
+        self.assertEqual(getParser("table").run([]), [])
+        self.assertEqual(getParser("table").run([tb(0, 0, 10, 10, "")]), [])
+
+
 class TestTableParser(unittest.TestCase):
     """测试 Table 解析器与 Umi-OCR 文本块处理流程的接入。"""
 

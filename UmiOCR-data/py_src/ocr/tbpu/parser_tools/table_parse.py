@@ -11,20 +11,26 @@
 #
 # 处理流程：
 #   1. 按纵坐标把文本块聚成“行”；
-#   2. 行内按水平间距把相邻块合并成“单元格”（一个单元格的文字可能被切成多块）；
-#   3. 统计各行的单元格数，取出现次数最多的值 K 作为列数；
-#   4. 单元格数恰好为 K 的行是候选行，再剔除横向位置与本列对不上的行；
-#   5. 连续的候选行组成一张表，一页里可以有多张表。
+#   2. 行内按水平间距把相邻块合并成“单元格”；
+#   3. 自上而下扫描，把能落到同一组列锚点上的相邻行归为一个「局部表格区域」。
+#      行距突然变大、单元格位置对不上都会就地断开，因此一页里可以有多张
+#      列数不同、位置不同的表格；
+#   4. 每个区域单独摊平成二维表：先并入单元格内的续行，再校验首行是否
+#      真的像表头，最后判断它是不是多栏正文。
+#
+# 与「全页取一个主导列数」相比，局部区域的好处是：某一行少了几个块（空白
+# 单元格、漏检）只会让那一行出现空格子，不会把整行踢掉，也不会把另一张
+# 列数不同的表拼进来。
 #
 # 已知局限（尽力而为，非完美还原）：
-#   - 单元格中的文字换行后，第二行会落到另一“行”里，无法合并回上格；
-#   - 跨列合并（colspan）的单元格会少于 K 个，该行会被当作非表格行；
-#   - 列数不同的多张表，一页里只处理出现次数最多的那种列数；
-#   - 紧挨着、中间没有其它文字的两张同列数表格，会被当成同一张表；
+#   - 跨列合并（colspan）会让那一行的单元格数变少，目前按位置硬塞，不做还原；
+#   - 紧挨着、行距与表内一致的两张同列数表格，仍会被当成一张；
 #   - 竖排（从上到下、从右到左）的表格不在支持范围内；
 #   - 没有明显间隙的表格（单元格文字紧贴）无法切分，需依赖检测模型。
 
 from statistics import median
+
+from bisect import insort
 
 from .paragraph_parse import word_separator  # 上下句间隔符
 
@@ -35,16 +41,31 @@ CELL_MERGE_RATIO = 0.6
 # 表格成立所需的最小行列数
 MIN_ROWS = 2  # 含表头
 MIN_COLS = 2
-# 列位置一致性容差：单元格中心与所在列中心的偏移，超过 列宽 × 0.5 或
-# 行高 × 1.5（取较大者）就认为这一行不属于表格（页眉、正文行等）
-COL_WIDTH_RATIO = 0.5
+# 单元格落到某一列的容差：重叠比例 0.35，或中心距离不超过 列宽 × 0.45 / 行高 × 1.5
+COL_OVERLAP_RATIO = 0.35
+COL_CENTER_RATIO = 0.45
 COL_HEIGHT_RATIO = 1.5
-# 正文（多栏排版）判别的中位字数阈值：
-# 正文行是一整句或半句，文字普遍较长；表格单元格则普遍很短。
-# 单元格文字的中位长度达到该值时，认为这是多栏正文而不是表格。
-PROSE_MEDIAN_LENGTH = 14
-# 判定正文所需的最少行数。行数太少（两行的小表格）不做此判别
+# 首行当表头时，每个格子与本列的重叠比例下限；
+# 宽度和列差不多、只是位置偏一点的格子仍算合格，宽度远大于本列的（多半是
+# 表格前面横跨几列的一行字）就不算。
+HEADER_OVERLAP = 0.3
+HEADER_WIDTH_RATIO = 1.8
+# 垂直方向断开：行距超过 中位行距 × 1.5 且超过 行高 × 1.2，就另起一张表
+GAP_SPLIT_RATIO = 1.5
+GAP_SPLIT_HEIGHT = 1.2
+# 续行：与上一行间距小于 行高 × 0.5，且 80% 落在某一列的范围内
+CONTINUE_GAP_RATIO = 0.5
+CONTINUE_OVERLAP = 0.8
+# 正文（多栏排版）判别的阈值：
+# 正文每一“格”其实是一整行文字，字数多、几乎占满列宽，还常以标点收尾；
+# 表格单元格则普遍很短。三项凑够一定分数就按正文处理。
 PROSE_MIN_ROWS = 3
+PROSE_LEN_HIGH = 18  # 中位字数达到该值记 2 分
+PROSE_LEN_MID = 12  # 中位字数达到该值记 1 分
+PROSE_FILL = 0.85  # 中位填充率达到该值记 1 分
+PROSE_PUNCT = 0.45  # 以句读标点收尾的比例达到该值记 1 分
+PROSE_SCORE = 3
+PUNCT_END = "，。；：！？、,.;:!?"
 
 
 # 求中位数。空列表返回 0 。
@@ -96,71 +117,263 @@ def merge_cells(items, row):
     return cells
 
 
-# 求每一列的中心与宽度（取中位数，避免个别宽单元格带偏）
-def _column_stats(rows_cells):
-    centers, widths = [], []
-    for c in range(len(rows_cells[0])):
-        boxes = [row[c]["box"] for row in rows_cells]
-        centers.append(median([(b[0] + b[2]) / 2 for b in boxes]))
-        widths.append(median([b[2] - b[0] for b in boxes]))
-    return centers, widths
+# 一列的左右边界（取中位数，个别宽单元格带不偏）。
+# 每一列都维护排好序的左右边缘，取中位数是 O(1)，省掉反复排序。
+def _col_bounds(col):
+    return _median_sorted(col["left"]), _median_sorted(col["right"])
 
 
-# 剔除横向位置与表格列对不上的行。
-# 逐次找出偏移最大的一行丢掉，再重新统计列中心，直到所有行都在容差内
-# 或者只剩最少行数。表格下方的说明行、混进来的页脚都会被清掉。
-# 第一行按表头处理，不参与校验 —— 表头的对齐方式经常与数据行不同
-# （标题居中、数字右对齐），一起校验会把真正的表头丢掉。
-def filter_rows(rows_cells):
-    keep = list(range(len(rows_cells)))
-    while len(keep) > MIN_ROWS:
-        cells = [rows_cells[i] for i in keep]
-        centers, widths = _column_stats(cells)
-        height = _median([c["box"][3] - c["box"][1] for row in cells for c in row])
-        drop, worst = None, 0.0
-        for n, i in enumerate(keep):
-            if n == 0:  # 表头不校验
+# 对有序列表求中位数
+def _median_sorted(values):
+    n = len(values)
+    if not n:
+        return 0.0
+    mid = n // 2
+    return values[mid] if n % 2 else (values[mid - 1] + values[mid]) / 2
+
+
+# 单元格与某一列的贴合度：返回 (是否可接受, 重叠比例)。
+# 表头常常比数据行窄很多、或者居中，光看中心距离会误判，所以同时看重叠比例。
+def _cell_col_fit(cell, bounds, height):
+    cl, cr = bounds
+    x0, x1 = cell["box"][0], cell["box"][2]
+    width = max(x1 - x0, 1.0)
+    col_width = max(cr - cl, 1.0)
+    overlap = min(x1, cr) - max(x0, cl)
+    ratio = max(overlap, 0.0) / min(width, col_width)
+    dist = abs((x0 + x1) / 2 - (cl + cr) / 2)
+    tol = max(col_width * COL_CENTER_RATIO, height * COL_HEIGHT_RATIO, 2.0)
+    return ratio >= COL_OVERLAP_RATIO or dist <= tol, ratio
+
+
+# 把一行的单元格分配到各列。分不上、或者顺序交叉，都返回 None。
+# loose=True 时放宽到「离得最近的列」，供表头回推使用（表头常与数据行错位）。
+def _map_cells(cells, cols, height, loose=False):
+    bounds = [_col_bounds(o) for o in cols]
+    used = set()
+    mapping = []
+    for cell in cells:
+        best, best_ratio = None, 0.0
+        for ci, b in enumerate(bounds):
+            if ci in used:
                 continue
-            for c, cell in enumerate(cells[n]):
-                box = cell["box"]
-                tol = max(widths[c] * COL_WIDTH_RATIO, height * COL_HEIGHT_RATIO, 2.0)
-                offset = abs((box[0] + box[2]) / 2 - centers[c]) - tol
-                if offset > worst:
-                    drop, worst = i, offset
-        if drop is None:
-            break
-        keep.remove(drop)
-    return keep
+            if loose:
+                col_width = max(b[1] - b[0], 1.0)
+                dist = abs((cell["box"][0] + cell["box"][2]) / 2 - (b[0] + b[1]) / 2)
+                ok = dist <= max(col_width * 1.2, height * 2.0, 2.0)
+                ratio = 1.0 - dist / max(col_width, 1.0)
+            else:
+                ok, ratio = _cell_col_fit(cell, b, height)
+            if ok and (best is None or ratio > best_ratio):
+                best, best_ratio = ci, ratio
+        if best is None:
+            return None
+        used.add(best)
+        mapping.append(best)
+    if any(mapping[i] >= mapping[i + 1] for i in range(len(mapping) - 1)):
+        return None  # 列顺序交叉，说明不是同一套列
+    return mapping
 
 
-# 判断一组表格行是否其实是多栏正文（正文行被当成了单元格）
-def is_prose_rows(cells):
-    if len(cells) < PROSE_MIN_ROWS:
+# 首行能不能当表头：每个格子都得和它落到的列有明显重叠，
+# 只是「勉强够得着」说明它多半是表格前面的另一行字。
+def _header_fits(cells, cols, height):
+    mapping = _map_cells(cells, cols, height, loose=True)
+    if mapping is None:
         return False
-    lengths = [len(cell["text"]) for row in cells for cell in row]
-    return median(lengths) >= PROSE_MEDIAN_LENGTH
+    bounds = [_col_bounds(o) for o in cols]
+    for cell, ci in zip(cells, mapping):
+        _, ratio = _cell_col_fit(cell, bounds[ci], height)
+        if ratio >= HEADER_OVERLAP:
+            continue
+        width = cell["box"][2] - cell["box"][0]
+        col_width = bounds[ci][1] - bounds[ci][0]
+        if width <= col_width * HEADER_WIDTH_RATIO:
+            continue  # 宽度相当，只是位置偏移，仍按表头看
+        return False
+    return True
 
 
-# 把有序的行下标切成连续段，每段是一张表
-def _split_runs(indexes):
-    runs = []
-    for i in indexes:
-        if runs and i == runs[-1][-1] + 1:
-            runs[-1].append(i)
+# 新建一个表格区域
+def _new_region(r, cells, height):
+    return {
+        "rows": [[r, list(range(len(cells)))]],
+        "cols": [{"left": [c["box"][0]], "right": [c["box"][2]]} for c in cells],
+        "tops": [min(c["box"][1] for c in cells)],
+        "bottoms": [max(c["box"][3] for c in cells)],
+        "height": height,
+        "extra": [],  # 单元格内的续行：[{"row", "col", "text", "index"}]
+    }
+
+
+# 与区域最后一行是否断开了（垂直方向不连续）
+def _is_detached(region, cells):
+    top = min(c["box"][1] for c in cells)
+    gap = top - region["bottoms"][-1]
+    pitches = [
+        region["tops"][i] - region["tops"][i - 1] for i in range(1, len(region["tops"]))
+    ]
+    pitch = median(pitches) if pitches else region["height"]
+    limit = max(pitch * GAP_SPLIT_RATIO, region["height"] * GAP_SPLIT_HEIGHT)
+    return gap > limit
+
+
+# 把一行单块的文字并入上一行某个单元格（单元格内换行）
+def _add_continuation(region, r, cell):
+    gap = cell["box"][1] - region["bottoms"][-1]
+    if gap > region["height"] * CONTINUE_GAP_RATIO:
+        return False
+    width = max(cell["box"][2] - cell["box"][0], 1)
+    for ci, obs in enumerate(region["cols"]):
+        cl, cr = _col_bounds(obs)
+        overlap = min(cell["box"][2], cr) - max(cell["box"][0], cl)
+        if overlap >= width * CONTINUE_OVERLAP:
+            region["extra"].append(
+                {
+                    "row": len(region["rows"]) - 1,
+                    "col": ci,
+                    "text": cell["text"],
+                    "index": r,
+                }
+            )
+            region["bottoms"][-1] = max(region["bottoms"][-1], cell["box"][3])
+            return True
+    return False
+
+
+# 自上而下扫描所有行，切出若干表格区域
+def _detect_regions(rows_cells):
+    regions = []
+    cur = None
+    for r, cells in enumerate(rows_cells):
+        if len(cells) < MIN_COLS:  # 单块行：可能是续行，也可能是正文
+            if (
+                cur is not None
+                and len(cells) == 1
+                and _add_continuation(cur, r, cells[0])
+            ):
+                continue
+            cur = None
+            continue
+        height = _median([c["box"][3] - c["box"][1] for c in cells])
+        if cur is None:
+            cur = _new_region(r, cells, height)
+            regions.append(cur)
+            continue
+        if _is_detached(cur, cells):
+            cur = _new_region(r, cells, height)
+            regions.append(cur)
+            continue
+        mapping = _map_cells(cells, cur["cols"], cur["height"])
+        if mapping is None:  # 列对不上，另起一张表
+            cur = _new_region(r, cells, height)
+            regions.append(cur)
+            continue
+        cur["rows"].append([r, mapping])
+        cur["tops"].append(min(c["box"][1] for c in cells))
+        cur["bottoms"].append(max(c["box"][3] for c in cells))
+        for ci, cell in zip(mapping, cells):
+            col = cur["cols"][ci]
+            insort(col["left"], cell["box"][0])
+            insort(col["right"], cell["box"][2])
+    return regions
+
+
+# 首行是否像表头：用其余各行的列位置回推，对不上就当它是表格前的文字
+def _drop_fake_header(region, rows_cells):
+    rows = region["rows"]
+    if len(rows) < 3:
+        return rows  # 行数太少，不做判断，首行按表头用
+    if any(e["row"] == 0 for e in region["extra"]):  # 首行有续行并入，别再拆开
+        return rows
+    cols = [{"left": [], "right": []} for _ in region["cols"]]
+    for r, mapping in rows[1:]:
+        for ci, cell in zip(mapping, rows_cells[r]):
+            insort(cols[ci]["left"], cell["box"][0])
+            insort(cols[ci]["right"], cell["box"][2])
+    if not all(c["left"] for c in cols):
+        return rows
+    if not _header_fits(rows_cells[rows[0][0]], cols, region["height"]):
+        return rows[1:]
+    return rows
+
+
+# 一组表格行是否其实是多栏正文
+def _is_prose(region, rows_cells, rows):
+    if len(rows) < PROSE_MIN_ROWS:
+        return False
+    bounds = [_col_bounds(o) for o in region["cols"]]
+    lengths, fills = [], []
+    punct = 0
+    for r, mapping in rows:
+        for ci, cell in zip(mapping, rows_cells[r]):
+            text = cell["text"]
+            if not text:
+                continue
+            lengths.append(len(text))
+            cl, cr = bounds[ci]
+            fills.append((cell["box"][2] - cell["box"][0]) / max(cr - cl, 1.0))
+            if text[-1] in PUNCT_END:
+                punct += 1
+    if not lengths:
+        return False
+    mid = median(sorted(lengths))
+    score = 2 if mid >= PROSE_LEN_HIGH else (1 if mid >= PROSE_LEN_MID else 0)
+    if median(sorted(fills)) >= PROSE_FILL:
+        score += 1
+    if punct >= len(lengths) * PROSE_PUNCT:
+        score += 1
+    return score >= PROSE_SCORE
+
+
+# 把一个表格区域摊平成二维表
+def _build_table(region, rows_cells):
+    rows = region["rows"]
+    if len(rows) < MIN_ROWS:
+        return None
+    ncol = len(region["cols"])
+    grid = []
+    for r, mapping in rows:
+        row = [""] * ncol
+        for ci, cell in zip(mapping, rows_cells[r]):
+            row[ci] = cell["text"]
+        grid.append(row)
+    # 单元格内的续行并入上一行对应格子
+    for extra in region["extra"]:
+        row = grid[extra["row"]]
+        text = row[extra["col"]]
+        if text:
+            sep = word_separator(text[-1], extra["text"][0])
+            row[extra["col"]] = text + sep + extra["text"]
         else:
-            runs.append([i])
-    return runs
+            row[extra["col"]] = extra["text"]
+    # 表头校验：判断不了就整段保留
+    keep = _drop_fake_header(region, rows_cells)
+    if len(keep) < len(rows):
+        offset = len(grid) - len(keep)
+        grid = grid[offset:]
+        rows = keep
+    if len(rows) < MIN_ROWS:
+        return None
+    if _is_prose(region, rows_cells, rows):
+        return None
+    return {
+        "rowIndexes": [r for r, _ in rows],
+        "extraRows": [e["index"] for e in region["extra"]],
+        "header": grid[0],
+        "rows": grid[1:],
+    }
 
 
-# 从文本块列表重建表格。
+# 从文本块列表重建表格。一页里可能有多张表。
 # 参数 items ： [ ( (x0, y0, x1, y1), "文本" ), ... ]
 # 返回： None（不像表格） 或 字典：
 #   "groups": 行分组（每个元素为属于该行的块下标列表）
 #   "tables": 表格列表，每项含
 #       "rowIndexes": 该表占用的行下标（连续）
+#       "extraRows":  并入单元格的续行下标
 #       "header":     表头各单元格的文本
 #       "rows":       数据行各单元格的文本，二层列表
-#       "cells":      表格行的单元格列表（含包围盒），与 "rowIndexes" 一一对应
 def parseTables(items):
     # 过滤空文本块，并记录其下标，使返回值中的下标仍指向传入的原始列表
     indexes = [i for i, item in enumerate(items) if item[1]]
@@ -169,40 +382,11 @@ def parseTables(items):
         return None
     groups = group_rows(items)
     rows_cells = [merge_cells(items, row) for row in groups]
-    # 取出现次数最多的单元格数作为列数；次数相同时取较大的列数
-    counts = [len(cells) for cells in rows_cells]
-    col_count, row_count = 0, 0
-    for k in set(counts):
-        if k < MIN_COLS:
-            continue
-        n = counts.count(k)
-        if n > row_count or (n == row_count and k > col_count):
-            col_count, row_count = k, n
-    if col_count < MIN_COLS or row_count < MIN_ROWS:
-        return None
-    # 单元格数恰好为 K 的行是候选行
-    candidates = [i for i, cells in enumerate(rows_cells) if len(cells) == col_count]
-    if len(candidates) < MIN_ROWS:
-        return None
-    # 校验列位置一致性
-    kept = filter_rows([rows_cells[i] for i in candidates])
-    candidates = [candidates[n] for n in kept]
-    # 连续的候选行才属于同一张表
     tables = []
-    for run in _split_runs(candidates):
-        if len(run) < MIN_ROWS:
-            continue
-        cells = [rows_cells[i] for i in run]
-        if is_prose_rows(cells):
-            continue  # 多栏正文，不是表格
-        tables.append(
-            {
-                "rowIndexes": run,
-                "header": [cell["text"] for cell in cells[0]],
-                "rows": [[cell["text"] for cell in row] for row in cells[1:]],
-                "cells": cells,
-            }
-        )
+    for region in _detect_regions(rows_cells):
+        table = _build_table(region, rows_cells)
+        if table:
+            tables.append(table)
     if not tables:
         return None
     return {"groups": [[indexes[j] for j in row] for row in groups], "tables": tables}
