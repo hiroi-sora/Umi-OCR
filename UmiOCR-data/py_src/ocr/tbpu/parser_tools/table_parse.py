@@ -78,10 +78,27 @@ def _median(values):
 
 
 # 按纵坐标把文本块聚成行。返回 [ [下标...], ...] ，行内按 x 从左到右排序。
+# 高度超过全页中位高度 TALL_BLOCK_RATIO 倍的块（竖排边注、水印、跨很多行的合并格）
+# 单独成行：行高是按整行并集算的，一旦并进一个上千像素高的块，页面上后面所有文字
+# 都会跟它“重叠”，被吸进同一行，表格就没了。
+TALL_BLOCK_RATIO = 8
+
+
 def group_rows(items):
+    heights = sorted(items[i][0][3] - items[i][0][1] for i in range(len(items)))
+    median_h = heights[len(heights) // 2] if heights else 0
+    tall_limit = median_h * TALL_BLOCK_RATIO if median_h > 0 else 0
     order = sorted(range(len(items)), key=lambda i: items[i][0][1])
-    rows = []
+    normal = []
+    tall = []
     for i in order:
+        box = items[i][0]
+        if tall_limit > 0 and box[3] - box[1] > tall_limit:
+            tall.append(i)
+        else:
+            normal.append(i)
+    rows = []
+    for i in normal:
         box = items[i][0]
         if rows:
             row = rows[-1]
@@ -93,6 +110,8 @@ def group_rows(items):
                 row.append(i)
                 continue
         rows.append([i])
+    rows.extend([i] for i in tall)  # 巨高块各自成行，再按纵坐标插回原位置
+    rows.sort(key=lambda row: min(items[j][0][1] for j in row))
     for row in rows:
         row.sort(key=lambda j: items[j][0][0])
     return rows
@@ -177,7 +196,7 @@ def _map_cells(cells, cols, height, loose=False):
             if loose:
                 col_width = max(b[1] - b[0], 1.0)
                 dist = abs((cell["box"][0] + cell["box"][2]) / 2 - (b[0] + b[1]) / 2)
-                ok = dist <= max(col_width * 1.2, height * 2.0, 2.0)
+                ok = dist <= max(col_width * 1.2, height * 3.0, 2.0)
                 ratio = 1.0 - dist / max(col_width, 1.0)
             else:
                 ok, ratio = _cell_col_fit(cell, b, height)
@@ -235,7 +254,7 @@ def _is_detached(region, cells):
 
 
 # 把一行单块的文字并入上一行某个单元格（单元格内换行）
-def _add_continuation(region, r, cell):
+def _add_continuation(region, r, cell, rows_cells):
     gap = cell["box"][1] - region["bottoms"][-1]
     if gap > region["height"] * CONTINUE_GAP_RATIO:
         return False
@@ -295,12 +314,22 @@ def _add_span_row(region, r, cell):
 
 # 自上而下扫描所有行，切出若干表格区域
 def _detect_regions(rows_cells):
+    heights = sorted(
+        c["box"][3] - c["box"][1] for cells in rows_cells for c in cells
+    )
+    tall_limit = heights[len(heights) // 2] * TALL_BLOCK_RATIO if heights else 0
     regions = []
     cur = None
     for r, cells in enumerate(rows_cells):
+        if (
+            len(cells) == 1
+            and tall_limit > 0
+            and cells[0]["box"][3] - cells[0]["box"][1] > tall_limit
+        ):
+            continue  # 竖排边注、水印这类巨高块：既不进表，也不打断当前区域
         if len(cells) < MIN_COLS:  # 单块行：可能是续行、空格子，也可能是正文
             if cur is not None and len(cells) == 1 and not _is_detached(cur, cells):
-                if _add_continuation(cur, r, cells[0]):
+                if _add_continuation(cur, r, cells[0], rows_cells):
                     continue
                 if _add_single_row(cur, r, cells[0]) or _add_span_row(cur, r, cells[0]):
                     continue
@@ -316,6 +345,19 @@ def _detect_regions(rows_cells):
             regions.append(cur)
             continue
         mapping = _map_cells(cells, cur["cols"], cur["height"])
+        if mapping is None and len(cur["rows"]) == 1:
+            # 第一行可能是个居中的表头：它自己的格框窄、落在列中间，拿它当列锚点，
+            # 下面的数据行就对不上。这时反过来用当前行建列，再看上一行能不能当表头。
+            head_r = cur["rows"][0][0]
+            head_cells = rows_cells[head_r]
+            trial = _new_region(r, cells, height)
+            head_map = _map_cells(head_cells, trial["cols"], height, loose=True)
+            if head_map is not None and _header_fits(head_cells, trial["cols"], height):
+                trial["rows"].insert(0, [head_r, head_map])
+                trial["tops"].insert(0, cur["tops"][0])
+                trial["bottoms"].insert(0, cur["bottoms"][0])
+                regions[-1] = cur = trial
+                continue
         if mapping is None:  # 列对不上，另起一张表
             cur = _new_region(r, cells, height)
             regions.append(cur)
@@ -331,10 +373,13 @@ def _detect_regions(rows_cells):
     # 收尾：末尾孤零零的跨列行多半是表格下面的一行字，撤掉
     for reg in regions:
         if reg["span"] is not None and reg["span"] == len(reg["rows"]) - 1:
+            last = reg["span"]
             reg["rows"].pop()
             reg["tops"].pop()
             reg["bottoms"].pop()
             reg["span"] = None
+            # 挂在被撤行上的续行一起撤掉，否则它的行号会越界
+            reg["extra"] = [e for e in reg["extra"] if e["row"] != last]
     return regions
 
 
