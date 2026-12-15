@@ -16,13 +16,16 @@ def _distance(point1, point2):
     return sqrt((point2[0] - point1[0]) ** 2 + (point2[1] - point1[1]) ** 2)
 
 
-# 计算一个box的旋转角度
-def _calculateAngle(box):
+# 计算一个box的旋转角度。
+# minVerticalRatio：只有「高 > 宽 × 该比例」的块才按竖排取右边缘的方向。
+# 默认 1.0 与旧行为完全一致（宽 < 高 即竖排）；表格方案传 2.0，避免单字块
+# （宽 16 高 27 这种）被当成竖排，把整页估成 90° 并转置。
+def _calculateAngle(box, minVerticalRatio=1.0):
     # 获取宽高
     width = _distance(box[0], box[1])
     height = _distance(box[1], box[2])
     # 选择距离较大的两个顶点对，计算角度弧度值
-    if width < height:
+    if width * minVerticalRatio < height:
         angle_rad = atan2(box[2][1] - box[1][1], box[2][0] - box[1][0])
     else:
         angle_rad = atan2(box[1][1] - box[0][1], box[1][0] - box[0][0])
@@ -35,9 +38,11 @@ def _calculateAngle(box):
 
 
 # 估计一组文本块的旋转角度
-def _estimateRotation(textBlocks):
+def _estimateRotation(textBlocks, minVerticalRatio=1.0):
     # blocks["box"] = [左上角,右上角,右下角,左下角]
-    angle_rads = (_calculateAngle(block["box"]) for block in textBlocks)
+    angle_rads = (
+        _calculateAngle(block["box"], minVerticalRatio) for block in textBlocks
+    )
     median_angle = median(angle_rads)  # 中位数
     return median_angle
 
@@ -83,11 +88,12 @@ def _getBboxes(textBlocks, rotation_rad):
     return bboxes
 
 
-# 预处理 textBlocks ，将包围盒 ["box"] 转为标准化 bbox ，同时去除 ["text"] 不完整的项
-def linePreprocessing(textBlocks):
+# 预处理 textBlocks ，将包围盒 ["box"] 转为标准化 bbox ，同时去除 ["text"] 不完整的项。
+# minVerticalRatio 见 _calculateAngle：默认 1.0 与旧行为完全一致。
+def linePreprocessing(textBlocks, minVerticalRatio=1.0):
     textBlocks = [i for i in textBlocks if i.get("text", False)]
     # 判断角度
-    rotation_rad = _estimateRotation(textBlocks)
+    rotation_rad = _estimateRotation(textBlocks, minVerticalRatio)
     # 获取标准化bbox
     bboxes = _getBboxes(textBlocks, rotation_rad)
     # 写入tb

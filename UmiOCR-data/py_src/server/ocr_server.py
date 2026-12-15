@@ -3,7 +3,7 @@ import json
 from .bottle import request
 from ..mission.mission_ocr import MissionOCR
 from ..utils.utils import initConfigDict
-from ..ocr.output.tools import getDataText
+from ..ocr.output.tools import getDataText, getPublicData
 
 
 # 获取ocr配置字典。 is_format=False 时不含 format 选项。
@@ -26,6 +26,7 @@ def get_ocr_options(is_format=True):
             ["single_line", "单栏-总是换行"],
             ["single_none", "单栏-无换行"],
             ["single_code", "单栏-保留缩进"],
+            ["table", "表格-按单元格对齐"],
             ["none", "不做处理"],
         ],
     }
@@ -121,6 +122,10 @@ def init(UmiWeb):
         # 同步执行
         resList = MissionOCR.addMissionWait(opt, {"base64": data["base64"]})
         res = resList[0]["result"]
+        if res["code"] == 100 and isinstance(res["data"], list):
+            # 去掉 origin 等内部字段，接口只返回识别结果本身
+            res = dict(res)
+            res["data"] = getPublicData(res["data"])
         if opt["data.format"] == "text":  # 转纯文本
             if res["code"] == 100:
                 res["data"] = getDataText(res["data"])

@@ -6,6 +6,7 @@ import fitz  # PyMuPDF
 
 from umi_log import logger
 from .output import Output
+from .tools import getPdfTextBlocks
 
 
 class OutputPdfLayered(Output):
@@ -94,7 +95,8 @@ class OutputPdfLayered(Output):
         protation = page.rotation  # 获取页面旋转角度
         isInsertFont = False  # 当前是否进行过字体注入
         # 插入文本，用shape.insert_text（可编辑）或page.insert_text（不可编辑）
-        for tb in res["data"]:
+        # 表格方案合并出的整表文块会先展开成原始单元格，各格仍落在自己的位置上
+        for tb in getPdfTextBlocks(res["data"]):
             if self.opacity == 0 and "from" in tb and tb["from"] == "text":
                 continue  # 双层（透明文字）模式下，跳过直接提取的文本，只写入OCR文本
             if not isInsertFont:  # 页面插入字体
