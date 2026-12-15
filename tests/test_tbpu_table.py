@@ -650,5 +650,78 @@ class TestWrappedCells(unittest.TestCase):
         self.assertEqual(table["rows"], [["值1", "很长的一行说明续行"]])
 
 
+class TestBlockIdentity(unittest.TestCase):
+    """原始块身份：每个输入块要么进表（正行/续行），要么原样输出成正文，不能消失或重复。"""
+
+    def _doc(self):
+        blocks = [
+            tb(40, 20, 160, 50, "表 1 各城市销量"),
+            # 第一张表（两行）
+            tb(40, 70, 90, 100, "城市"),
+            tb(200, 70, 250, 100, "销量"),
+            tb(40, 110, 90, 140, "北京"),
+            tb(200, 110, 250, 140, "1280"),
+            tb(40, 150, 90, 180, "上海"),
+            tb(200, 150, 250, 180, "1093"),
+            # 中间一段正文
+            tb(40, 210, 400, 240, "这是一段正文，不属于任何表格。"),
+            # 第二张表，列数和位置都不同
+            tb(40, 270, 90, 300, "编号"),
+            tb(160, 270, 260, 300, "说明"),
+            tb(300, 270, 360, 300, "数量"),
+            tb(40, 310, 90, 340, "A-1"),
+            tb(160, 310, 260, 340, "第一条"),
+            tb(300, 310, 360, 340, "3"),
+            tb(40, 350, 90, 380, "B-2"),
+            tb(160, 350, 260, 380, "第二条"),
+            tb(300, 350, 360, 380, "5"),
+            # 表格下面的一行字
+            tb(40, 400, 400, 430, "数据来源：统计局"),
+        ]
+        return blocks
+
+    def test_every_input_block_has_one_owner(self):
+        blocks = self._doc()
+        items = items_of(blocks)
+        res = parseTables(items)
+        self.assertIsNotNone(res)
+        owned = []
+        for t in res["tables"]:
+            owned += t["rowIndexes"] + t["extraRows"]
+        self.assertEqual(len(owned), len(set(owned)), "同一个块被分给了多处")
+        # 所有块要么属于某张表，要么原样输出成正文，总数不能少
+        out = getParser("table").run([dict(b) for b in blocks])
+        text = "\n".join(b["text"] for b in out)
+        for i, b in enumerate(blocks):
+            self.assertIn(b["text"], text, "块 %d 丢了: %r" % (i, b["text"]))
+
+    def test_same_text_at_different_positions_are_not_merged(self):
+        """两处文字一样但位置不同的块，不能被当成重复检测吞掉一个。"""
+        blocks = [
+            tb(40, 70, 90, 100, "项目"),
+            tb(200, 70, 260, 100, "数量"),
+            tb(40, 110, 90, 140, "苹果"),
+            tb(200, 110, 240, 140, "3"),
+            tb(40, 150, 90, 180, "苹果"),
+            tb(200, 150, 240, 180, "5"),
+        ]
+        res = parseTables(items_of(blocks))
+        self.assertIsNotNone(res)
+        self.assertEqual(res["tables"][0]["rows"], [["苹果", "3"], ["苹果", "5"]])
+
+    def test_duplicate_detection_keeps_one_representative(self):
+        """同一格被检出两次（框几乎重合）只保留一份文字，原始块数不丢正文。"""
+        blocks = [
+            tb(40, 70, 90, 100, "项目"),
+            tb(200, 70, 260, 100, "数量"),
+            tb(40, 110, 90, 140, "苹果"),
+            tb(42, 111, 92, 141, "苹果"),  # 重复框
+            tb(200, 110, 240, 140, "3"),
+        ]
+        res = parseTables(items_of(blocks))
+        self.assertIsNotNone(res)
+        self.assertEqual(res["tables"][0]["rows"], [["苹果", "3"]])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
