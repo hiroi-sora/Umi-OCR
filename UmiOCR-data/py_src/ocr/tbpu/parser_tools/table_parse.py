@@ -1,4 +1,4 @@
-﻿# =========================================
+# =========================================
 # ============ 表格结构重建 ===============
 # =========================================
 
@@ -182,25 +182,42 @@ def _cell_col_fit(cell, bounds, height):
 
 
 # 把一行的单元格分配到各列。分不上、或者顺序交叉，都返回 None。
-# loose=True 时放宽到「离得最近的列」，供表头回推使用（表头常与数据行错位）。
+# loose=True 时按「离哪列近」放宽，供表头回推使用（表头常与数据行错位）。
 def _map_cells(cells, cols, height, loose=False):
     bounds = [_col_bounds(o) for o in cols]
+    if loose:
+        return _map_loose_by_distance(cells, bounds, height)
     mapping = []
     start = 0  # 格子按 x 排序，列也只能往后找，省掉重复比较
     for cell in cells:
         best, best_ratio = None, 0.0
         for ci in range(start, len(bounds)):
             b = bounds[ci]
-            if best is not None and b[0] > cell["box"][2] and not loose:
+            if best is not None and b[0] > cell["box"][2]:
                 break  # 后面的列都在格子右边了，看了也没用
-            if loose:
-                col_width = max(b[1] - b[0], 1.0)
-                dist = abs((cell["box"][0] + cell["box"][2]) / 2 - (b[0] + b[1]) / 2)
-                ok = dist <= max(col_width * 1.2, height * 3.0, 2.0)
-                ratio = 1.0 - dist / max(col_width, 1.0)
-            else:
-                ok, ratio = _cell_col_fit(cell, b, height)
+            ok, ratio = _cell_col_fit(cell, b, height)
             if ok and (best is None or ratio > best_ratio):
+                best, best_ratio = ci, ratio
+        if best is None:
+            return None
+        mapping.append(best)
+        start = best + 1
+    return mapping
+
+
+def _map_loose_by_distance(cells, bounds, height):
+    mapping = []
+    start = 0
+    for cell in cells:
+        best, best_ratio = None, 0.0
+        for ci in range(start, len(bounds)):
+            b = bounds[ci]
+            col_width = max(b[1] - b[0], 1.0)
+            dist = abs((cell["box"][0] + cell["box"][2]) / 2 - (b[0] + b[1]) / 2)
+            if dist > max(col_width * 1.2, height * 3.0, 2.0):
+                continue
+            ratio = 1.0 - dist / max(col_width, 1.0)
+            if best is None or ratio > best_ratio:
                 best, best_ratio = ci, ratio
         if best is None:
             return None
@@ -253,6 +270,18 @@ def _is_detached(region, cells):
     return gap > limit
 
 
+def _append_extra(region, r, ci, cell):
+    region["extra"].append(
+        {
+            "row": len(region["rows"]) - 1,
+            "col": ci,
+            "text": cell["text"],
+            "index": r,
+        }
+    )
+    region["bottoms"][-1] = max(region["bottoms"][-1], cell["box"][3])
+
+
 # 把一行单块的文字并入上一行某个单元格（单元格内换行）
 def _add_continuation(region, r, cell, rows_cells):
     gap = cell["box"][1] - region["bottoms"][-1]
@@ -263,16 +292,21 @@ def _add_continuation(region, r, cell, rows_cells):
         cl, cr = _col_bounds(obs)
         overlap = min(cell["box"][2], cr) - max(cell["box"][0], cl)
         if overlap >= width * CONTINUE_OVERLAP:
-            region["extra"].append(
-                {
-                    "row": len(region["rows"]) - 1,
-                    "col": ci,
-                    "text": cell["text"],
-                    "index": r,
-                }
-            )
-            region["bottoms"][-1] = max(region["bottoms"][-1], cell["box"][3])
+            _append_extra(region, r, ci, cell)
             return True
+    # 列锚点可能还偏窄（比如居中表头留下的），退回「上一行实际的格子」再比一次。
+    # 上一行是跨列行时不比：那多半是表格里的分组说明，续行贴上去会把结构搞乱。
+    if region["span"] is None and region["rows"]:
+        prev_r, prev_map = region["rows"][-1]
+        for ci, c in zip(prev_map, rows_cells[prev_r]):
+            # 续行应该落在上一行那个格子的范围内；页脚之类比格子还宽或偏出去的除外
+            tol = (c["box"][2] - c["box"][0]) * 0.1 + 2
+            if (
+                cell["box"][0] >= c["box"][0] - tol
+                and cell["box"][2] <= c["box"][2] + tol
+            ):
+                _append_extra(region, r, ci, cell)
+                return True
     return False
 
 
@@ -370,6 +404,43 @@ def _detect_regions(rows_cells):
             col = cur["cols"][ci]
             insort(col["left"], cell["box"][0])
             insort(col["right"], cell["box"][2])
+        # 单元格换行有时出现在锚点行上方（DATE/TYPE 垂直居中，多行文字从上面开始）：
+        # 把紧贴在上面的单格行并进新行的对应格子（首列的不并，那是下一行的行首）
+        new_top = min(c["box"][1] for c in cells)
+        prev_top = new_top
+        while len(cur["rows"]) >= 2 and len(cur["rows"][-2][1]) == 1:
+            pr = cur["rows"][-2][0]
+            pcells = rows_cells[pr]
+            if len(pcells) != 1:
+                break
+            c = pcells[0]
+            if prev_top - c["box"][3] > cur["height"] * CONTINUE_GAP_RATIO:
+                break
+            target = None
+            for ci, nc in zip(mapping, cells):
+                tol = (nc["box"][2] - nc["box"][0]) * 0.1 + 2
+                if (
+                    ci != 0
+                    and c["box"][0] >= nc["box"][0] - tol
+                    and c["box"][2] <= nc["box"][2] + tol
+                ):
+                    target = ci
+                    break
+            if target is None:
+                break
+            cur["rows"].pop(-2)
+            cur["tops"].pop(-2)
+            cur["bottoms"].pop(-2)
+            cur["extra"].append(
+                {
+                    "row": len(cur["rows"]) - 1,
+                    "col": target,
+                    "text": c["text"],
+                    "index": pr,
+                    "before": True,
+                }
+            )
+            prev_top = c["box"][1]
     # 收尾：末尾孤零零的跨列行多半是表格下面的一行字，撤掉
     for reg in regions:
         if reg["span"] is not None and reg["span"] == len(reg["rows"]) - 1:
@@ -442,13 +513,25 @@ def _build_table(region, rows_cells):
         for ci, cell in zip(mapping, rows_cells[r]):
             row[ci] = cell["text"]
         grid.append(row)
-    # 单元格内的续行并入上一行对应格子
+    # 单元格内的续行并入对应格子：后置的接在后面，前置的（锚点行上方那几行）接在前面
     for extra in region["extra"]:
+        if extra.get("before"):
+            continue
         row = grid[extra["row"]]
         text = row[extra["col"]]
         if text:
             sep = word_separator(text[-1], extra["text"][0])
             row[extra["col"]] = text + sep + extra["text"]
+        else:
+            row[extra["col"]] = extra["text"]
+    for extra in reversed(region["extra"]):
+        if not extra.get("before"):
+            continue
+        row = grid[extra["row"]]
+        text = row[extra["col"]]
+        if text:
+            sep = word_separator(extra["text"][-1], text[0])
+            row[extra["col"]] = extra["text"] + sep + text
         else:
             row[extra["col"]] = extra["text"]
     # 表头校验：判断不了就整段保留

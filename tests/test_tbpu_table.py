@@ -612,5 +612,43 @@ class TestTableParser(unittest.TestCase):
         self.assertEqual(table["rows"][1], ["AT", "Awareness and Training"])
 
 
+class TestWrappedCells(unittest.TestCase):
+    """单元格里换行，且锚点列（日期/编号）垂直居中：续行可能落在锚点行的上面。"""
+
+    def test_wrapped_cell_above_anchor_row(self):
+        blocks = [
+            tb(40, 20, 100, 46, "日期"),
+            tb(160, 20, 400, 46, "说明"),
+            # 第一行数据：说明两行，日期垂直居中在第二行上（第一行说明在日期行上面）
+            tb(40, 76, 100, 102, "2020-01"),
+            tb(160, 62, 390, 88, "第一行说明文字"),
+            tb(160, 88, 380, 114, "续行文字"),
+            # 第二行数据
+            tb(40, 124, 100, 150, "2020-02"),
+            tb(160, 124, 400, 150, "第二条说明"),
+        ]
+        res = parseTables(items_of(blocks))
+        self.assertIsNotNone(res)
+        table = res["tables"][0]
+        self.assertEqual(table["header"], ["日期", "说明"])
+        self.assertEqual(len(table["rows"]), 2)
+        self.assertEqual(table["rows"][0], ["2020-01", "第一行说明文字续行文字"])
+
+    def test_continuation_under_narrow_header(self):
+        """列锚点被表头带窄时，落在上一行格子里面的续行仍应并进同一格。"""
+        blocks = [
+            tb(60, 30, 100, 56, "A"),
+            tb(380, 30, 420, 56, "B"),
+            tb(40, 70, 80, 96, "值1"),
+            tb(250, 70, 470, 96, "很长的一行说明"),
+            tb(250, 96, 330, 122, "续行"),
+        ]
+        res = parseTables(items_of(blocks))
+        self.assertIsNotNone(res)
+        table = res["tables"][0]
+        self.assertEqual(table["header"], ["A", "B"])
+        self.assertEqual(table["rows"], [["值1", "很长的一行说明续行"]])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
